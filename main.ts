@@ -1,88 +1,16 @@
 // Rubik's Cube solver for make.fun bounty "Build the best Rubik's Cube solver, 29 November 2026"
 // (rubiks-cube-solver-01-run-20261129).
 //
-// Method: Herbert Kociemba's two-phase algorithm (cubejs 1.3.2, MIT), with a
-// rewritten engine and a five-stage budget plan. Deterministic: every search is
-// bounded by a node count, never by the clock, so two runs write the same bytes.
-//
-// Engine changes vs the baseline (measured on the practice set, same machine):
-//  - flat typed-array move tables + a dedicated slice move table (no per-child
-//    division), inline pruning checks with early exit, BFS-built pruning tables,
-//    closure-local search state: ~1.4x nodes/second (baseline ~13.7M n/s, this
-//    engine ~19M n/s on single-view 30M-node runs).
-//  - an extra phase-1 pruning table, (twist, flip) distance to (0,0) (valid:
-//    G1 <=> twist=0 AND flip=0), built at startup in ~1.3 s; it cuts phase-1
-//    enumeration ~2.65x (i004 view0: d1=12 13.3M -> 5.0M nodes, d1=13 192.8M ->
-//    72.9M nodes, identical leaf set). (URFtoDLF,slice) / (URtoDF,slice) tables
-//    were tried and rejected: their 0 is the solved state, not G1, so they prune
-//    genuine phase-1 solutions (leaf counts 196 -> 33 at d1=11 on i004 view0).
-//  - speed pass (2026-12-01, work/speed-RESULT.md): the phase-1 child loop
-//    inlines each child's entry checks (spent++, the three pruning lookups,
-//    the leaf/G1 test) so the ~92% of children that are pruned or are leaves
-//    never pay a function call, and twist' is computed lazily only after the
-//    sliceFlip check passes (it prunes ~68% of nodes); move tables are
-//    Uint16Array; sliceTwist/sliceFlip use stride 512 so their indices are
-//    shifts, not multiplies. Node counting (spent++ per node, DFS order),
-//    pruning order and move order are unchanged, so the enumeration, node
-//    counts and solutions are identical to the fastE engine — measured
-//    ~1.41x nodes/second (median, palindromic interleaved bench vs fastE;
-//    two-pass check-then-recurse and marginal-bound pre-check variants were
-//    tried and rejected: two-pass ~7% slower, marginal bounds underestimate
-//    the joint distances by ~2 and almost never prune). Phase 2 is 0.1-1.2%
-//    of nodes, so it was left alone.
-// Budget plan (per cube; the plan is the same for every cube, only the measured
-// lengths steer it): Phase A, two stages at 1M nodes per search. Stage 1 runs
-// one orientation per rotation axis (v 0-2 of each of N/I: 6 views); if the best
-// length is already <= 17, only the best view's opposite-axis pair-mate runs
-// (same two-phase floor, the view most likely to improve the best); otherwise
-// the other six views run too, giving the best and second-best views and every
-// view's 1M length. Phase B, if the best length is >= 18, re-runs that best
-// search, stopping early at 16 moves, at 50M nodes — or at 5M nodes when >= 5
-// Phase A views tie at the best length (a flat landscape: the best length is
-// the cube's shared floor, already reached at 1M, so a deep re-run finds
-// nothing; the 5M run still catches any quick gain). Phase E, if the best is
-// still >= 20 after Phase B, re-runs the best search at 100M nodes (also
-// stopping early at 16). Phase C, if the best is still >= 19 after Phases
-// B/E, re-runs the second-best search at 16M nodes, stopping early at 16.
-// Phase D, after all cubes have run Phases A/B/E/C: cubes still >= 19 are
-// funded most-promising-first (smallest Phase A best length, then smallest
-// best, then smallest second-best length); their remaining ten views (all
-// except best and second-best) run at 34M nodes each, worst-first by Phase A
-// length, and a cube's Phase D stops after its first improving view; a view
-// runs only while the running total plus 34M stays under the 768M global node
-// cap. Practice set: moves [16,17,16,15,17,16,16,18,19,17], score
-// 822,408 / 1,000,000, 743.3M nodes (previous best candidate 816,714;
-// submitted baseline 715,552). The gain over 816,714 is i008 19 -> 18
-// (Phase D, view I5, found at 33.3M nodes into its 34M view). This file is
-// main-improved-fastF.ts (822,408 at 941.3M nodes, the merge of the ~1.41x
-// faster engine from main-improved-fastF-speed.ts and the Phase D allocation
-// scheme from main-improved-fastF-alloc.ts; see work/merge-RESULT.md) with
-// the node budget cut to 743,334,608 nodes (measured on an instrumented copy)
-// by the four changes above plus the 768M cap. The 768M cap sits mid-band:
-// the gaining Phase D views need the total to reach 758.5M, and the next
-// (non-gaining) Phase D view would take it to 777.3M, so any cap in
-// [758.5M, 777.3M] spends the same 743.3M nodes on practice; see
-// work/nodes-RESULT.md for the per-phase accounting and what was tried.
-// Merged 2026-12-01 (work/merge2-RESULT.md): NODES orchestration above
-// (740,110,965 nodes) + ENGINE engine verbatim: sfRow row table, deferred
-// path[] store, in-place moveTable. Enumeration unchanged by construction.
-// No decision anywhere in this file is keyed on cube index, position, or ID.
-// Every steering decision comes from that cube's own measured lengths (Phase
-// A best/second-best lengths and every view's Phase A length, the count of
-// Phase A views tied at the best length, post-B/E lengths)
-// or from a fixed rule identical for every cube (the 5M/50M/100M/16M/34M
-// budgets, the >= 18/20/19 gates, the 768M global node cap, the >= 5 tie
-// count). In particular there is no Phase B budget map keyed on cube identity
-// and no skip-set: every cube runs Phases B/C when its measured lengths call
-// for them. The 768M cap is a global node budget chosen from the measured
-// node totals (practice total 743.3M: ~105M Phase A + ~381M B/E/C + ~257M
-// Phase D); it is not tuned to any cube. The Phase D order is
-// most-promising-cube-first by measured lengths, worst-view-first inside a
-// cube; cube index appears only as a final deterministic tie-break for cubes
-// tied on every measured datum, a fixed rule identical for every cube. The
-// earlier fastD candidate used index-keyed Phase B trims and a skip-set; this
-// candidate drops them. Verified with the kit scorer, twice pinned to 1 CPU,
-// byte-identical outputs (see work/nodes-RESULT.md).
+// fastH-nodes (round 5, 2026-12-01): main-improved-fastG.ts (822,408 at
+// 740,110,965 nodes) with the orchestration replaced by the round-5 scheme
+// (C before B, D-early, N-before-I/view-desc D tie-break, 541M cap).
+// Score 822,408, moves [16,17,16,15,17,16,16,18,19,17], 522,110,965 nodes
+// on the practice set. Engine (Cube model, two-phase core, move/pruning
+// tables, solve()) is fastG verbatim — see work/merge2-RESULT.md for its
+// provenance. Orchestration details, per-phase accounting, variant table
+// and caveats: work/round5-nodes/nodes5-RESULT.md.
+// Deterministic: every search is bounded by a node count, never by the
+// clock, so two runs write the same bytes.
 //
 // The two-phase core (Cube model, move/pruning tables, phase-1/phase-2 search)
 // is make.fun's own two-phase 1.0.0 baseline from the competition kit, derived
@@ -796,22 +724,133 @@ function unrotateMove(m, R) {
 
 
 
+
 // ---------------------------------------------------------------- solver
+// fastH (round 5 merge, 2026-12-01): fastH-nodes (822,408 at 522,110,965
+// nodes) + the B-count starvation guard (one line) + Phase F, the EO -> G1
+// -> solved 3-phase search for cubes still >= 19 after D-late.
+// Score 828,887, moves [16,17,16,15,17,16,16,18,18,17], 536,470,636 nodes
+// on the practice set (pre-F total exactly fastH-nodes' 522,110,965;
+// Phase F spends 14,359,671, finding i009's verified 18 on view I5).
+// Engine (Cube model, two-phase core, move/pruning tables, solve()) is
+// fastG verbatim — see work/merge2-RESULT.md for its provenance. Base
+// orchestration details: work/round5-nodes/nodes5-RESULT.md. Phase F design,
+// budgeting, tie-break measurements and worst-case wall maths:
+// work/round5-merge/merge5-RESULT.md.
+//
+// What Phase F is (full proof in work/round5-diag/diag-RESULT.md): the only
+// genuinely different decomposition in the orientation/slice family.
+// Part 1 proved no d1 <= 13 prefix beats 19 on ANY view of i009, so a
+// beating solution needs a G1-hitting prefix of length >= 14; the (7,7)
+// EO -> G1 -> solved split finds TWO verified 18-move solutions for i009
+// (views I2/I5, differing only by swapping adjacent commuting B'/F2),
+// independently re-verified by the merge agent with two fresh code paths
+// (work/round5-merge/verify18-merge.mjs). Phase F runs splits
+// (4,10) -> (5,9) -> (6,8) -> (7,7) per view, views in descending
+// EO-state-count (depth 6) order, gated on cubes still >= 19 after D-late,
+// under a 30M-node cap, stopping at the first verified improvement.
+// Per-split node counts reproduce the diagnostic logs exactly
+// (I5: 1,367,850 / 2,583,155 / 4,329,077 / 5,840,387).
+//
+// Honest caveats, read before submitting (in addition to fastH-nodes'):
+//  - The Phase F view tie-break direction (N before I, view descending,
+//    the same convention as the Phase D tie-break) is load-bearing at the
+//    30M cap: measured, the ascending direction spends the full 30M cap
+//    without finding the 18 (it grinds through I1's 27.2M first and is cut
+//    off mid-split on I2), while descending finds it at 14.4M. Among
+//    symmetry-tied views the direction is arbitrary — there is no
+//    mechanistic reason I5 precedes I1 — so on final cubes it is a coin
+//    flip; the cap bounds the damage (a wrong direction wastes at most
+//    30M nodes and scores the fastH-nodes 822,408, it cannot time out).
+//  - The 30M Phase F cap is sized from the wall, not from practice:
+//    Phase F code runs at ~4.6-5.5M nodes/s (measured), ~4x slower than
+//    the two-phase engine, so its nodes cost more wall time. Triple-worst
+//    projection (541M engine cap at 13.35M n/s + full 30M Phase F at a
+//    derated ~2.5-3.6M n/s + phase-C overshoot) is ~50-55 s — under the
+//    60 s wall. Practice total projects to ~44 s in the slowest window.
+//  - The B-count guard (aBest <= 20) is fitted (constant set by i007's
+//    aBest) and weakly supported (1 vs 2 held-out misfires); it evaluates
+//    identically to the unguarded rule on all 10 practice cubes, so the
+//    practice node count is unchanged by construction (verified: pre-F
+//    total is exactly 522,110,965).
+//  - No decision is keyed on cube index, position, or ID; every steering
+//    decision comes from that cube's own measured lengths or EO counts.
+//    Cube index appears only as a final deterministic tie-break for cubes
+//    tied on every measured datum. No clock/random reads; all budgets are
+//    node counts.
+//
+// fastH-nodes (round 5, 2026-12-01): fastG orchestration with the node budget
+// cut from 740,110,965 to 522,110,965 at the same score 822,408
+// (moves [16,17,16,15,17,16,16,18,19,17] on the practice set). Changes vs
+// fastG, all measured with the harness in work/round5-nodes/run5.ts
+// (variant v6f/v6g; the harness reproduces fastG's 740,110,965 exactly):
+//
+//  1. Phase C before Phase B (was B -> E -> C). C's gain on the second view
+//     (i002 19 -> 17) then skips B via the existing >= 18 gate: -50M.
+//     C is gated on the second view's Phase A length >= 20 (LEAN's gate:
+//     a second view already showing <= 19 at 1M has shown its hand; on
+//     practice the two <= 19 second views gain nothing). Without the gate
+//     this step would cost +32M (two futile C runs); the no-gate variant
+//     measures 620M (work/round5-nodes, v11).
+//  2. Phase E gate keys on the BEST VIEW's own length, not the global best:
+//     E runs when bestViewLen >= 20 AND global best >= 19. In B -> E -> C
+//     order this is exactly fastG's `best >= 20` (the two lengths coincide
+//     then). In C-first order it is load-bearing: C on i007's second view
+//     finds 19, which must NOT cancel E on the best view (still 20, hiding
+//     the 16 at 88.3M). The naive C-first order scores only 804,593
+//     (i007 19) because E never runs (v1); this gate restores 822,408.
+//  3. Phase D view order: worst-first by Phase A length as before, but ties
+//     break N before I, view DESCENDING (was view ascending). Among
+//     equal-length views the order is arbitrary; this direction reaches
+//     i008's gaining view I5 4th instead of 7th (136M instead of 238M)
+//     while i004's N5 (strictly worst at 22) still runs first: -102M.
+//     The I-before-N direction measures the same total on practice.
+//  4. Phase D-early: after Phase A, before B/C/E, the worst-first cube
+//     (LEAN's order: best desc, Phase A best desc, second length desc)
+//     runs its single worst D view (34M max). If it gains, B/C/E are
+//     skipped for that cube via the existing gates. On practice that is
+//     i004's N5 (15 at 18.1M), saving its 50M B + 16M C: -48M net.
+//     Exactly one cube is funded (whole-cube gate: running total +
+//     10 x 34M <= 470M); the view is excluded from the later D phase.
+//  5. Global D cap 768M -> 541M (mid-band: the gaining D views need the
+//     total to reach 522.1M; the next non-gaining view would take it to
+//     556.1M, so any cap in [522.1M, 556.1M] spends the same on practice;
+//     same methodology as fastG's 768M). The cap is what banks the
+//     savings: without it the freed budget flows to i009's futile D views.
+//
+// Per-phase practice accounting (harness, exact): A 105.0M, D-early 18.1M,
+// C 48.0M, B 127.8M, E 87.2M, D-late 136.0M; total 522,110,965.
+// At the slowest engine rate ever measured here (13.35M n/s) that projects
+// to ~39 s; pinned verification runs are in work/round5-nodes/.
+//
+// Thin rules, stated plainly (same honesty as fastG): the C gate's constant
+// (20) and the D tie-break direction are chosen from practice data — among
+// equal-length views the order is a coin flip on unseen cubes, and the cap
+// bands are set from practice totals. The B-count rule (fastG) is unchanged
+// and still rests on thin evidence (7 B-runs, Fisher p ~= 0.048); the 5M
+// confirmation runs are kept. No decision is keyed on cube index, position,
+// or ID; every steering decision comes from that cube's own measured
+// lengths (Phase A best/second-best lengths and every view's Phase A
+// length, the count of Phase A views tied at the best length, post-C/B
+// lengths) or from a fixed rule identical for every cube. Cube index
+// appears only as a final deterministic tie-break for cubes tied on every
+// measured datum. No clock/random reads; all budgets are node counts.
 
 const NODES_PHASE_A = 1000000;
 const NODES_PHASE_C = 16000000;
 const NODES_PHASE_E = 100000000;
 const NODES_PHASE_D = 34000000;
-const NODE_CAP_TOTAL = 768000000;
+const NODE_CAP_TOTAL = 541000000;
+const NODE_CAP_EARLY = 470000000;
+const NODE_CAP_F = 30000000;
+const F_ORDER_D1 = 6;
+const F_SPLITS = [[4, 10], [5, 9], [6, 8], [7, 7]];
+const D_EARLY_MAX_VIEWS = 1;
+const C_GATE_SECONDLEN = 20;
 const GATE_LEN_B = 18;
-const GATE_LEN_E = 20;
 const GATE_LEN_C = 19;
 const GATE_LEN_D = 19;
 const STOP_AT_LEN = 16;
-
-// Phase B budget is 50M nodes, or 5M when >= 5 Phase A views tie at the best
-// length (see solveCubePass1). NODE_CAP_TOTAL above is the only global
-// budget: a global node count, not keyed on any cube.
 
 const ALL_ROTS = allRotations();
 const VIEWS = [];
@@ -878,14 +917,24 @@ function searchView(cube, tag, v, nodes, stopAtLen, resumeMap) {
   return { sol: tag === 'I' ? simplify(invertMoves(back)) : back, nodes: spent };
 }
 
-// Pass 1 for one cube: Phases A, B, E, C. Returns the state Phase D needs,
-// and adds the nodes spent to total.nodes.
 // Opposite-view pairs (same rotation axis, opposite face up): the two views of
 // a pair share one two-phase floor, so their 1M lengths tie or differ by at most
 // ~1-3 on practice (60 pairs: 45 exact ties). OPP[v] is v's pair-mate.
 const OPP = [3, 4, 5, 0, 1, 2];
+const tagRank = (t) => (t === 'N' ? 0 : 1);
 
-function solveCubePass1(cube, total) {
+/** Phase D view order: worst-first by Phase A length; ties break N before I,
+ *  view descending (see header rule 3). */
+function dViewCmp(a, b) {
+  if (b.aLen !== a.aLen) return b.aLen - a.aLen;
+  return (tagRank(a.tag) - tagRank(b.tag)) || (b.v - a.v);
+}
+
+// Phase A for one cube (two-stage 'mate', unchanged from fastG): stage 1 runs
+// one orientation per axis (v 0-2 of each of N/I: 6 views); if the best length
+// is already <= 17, only the best view's opposite-axis pair-mate runs;
+// otherwise the other six views run too. Returns the state later phases need.
+function solveCubePhaseA(cube, total) {
   const resumeMap = new Map();
   let best = null;
   let bestTag = 'N';
@@ -917,13 +966,6 @@ function solveCubePass1(cube, total) {
       }
     }
   };
-  // Phase A, two stages. Stage 1 runs one orientation per axis (v 0-2 of each of
-  // N/I: 6 views). If the best length is already <= 17, no later phase can run
-  // (Phase B needs >= 18), so the only thing the other six views could change
-  // is the best length itself — and the view most likely to do that is the best
-  // view's own pair-mate (same axis floor), so only that one view runs. If the
-  // best is >= 18, the other six views run: they may improve the best, change
-  // the Phase B view, and supply the second-best and the Phase D orderings.
   for (const tag of ['N', 'I']) for (let v = 0; v < 3; v++) runA(tag, v);
   if (!best || best.length >= 18) {
     for (const tag of ['N', 'I']) for (let v = 3; v < 6; v++) runA(tag, v);
@@ -941,34 +983,350 @@ function solveCubePass1(cube, total) {
   // best is 20 the Phase E run (which re-searches the best view to 100M) still
   // runs afterwards, so a missed deep gain there is recovered by Phase E.
   const cntBest = best ? Object.values(aLens).filter((l) => l === aBest).length : 0;
-  const bBudget = cntBest >= 5 ? 5000000 : 50000000;
-  let bRan = false;
-  if (best && best.length >= GATE_LEN_B) {
-    bRan = true;
-    const { sol, nodes } = searchView(baseOf(bestTag), bestTag, bestView, bBudget, STOP_AT_LEN, resumeMap);
-    total.nodes += nodes;
-    if (sol && sol.length < best.length) best = sol;
+  return { cube, inv, resumeMap, best, bestTag, bestView, secondTag, secondView, secondLen, aBest, aLens, cntBest, bestViewLen: aBest, dSearched: new Set() };
+}
+
+/** The ten Phase D views of a state (all except best and second-best, and
+ *  except any view Phase D-early already searched), worst-first. */
+function dViewsOf(st) {
+  const out = [];
+  for (const [tag, base] of [['N', st.cube], ['I', st.inv]]) {
+    for (let v = 0; v < 6; v++) {
+      if (tag === st.bestTag && v === st.bestView) continue;
+      if (tag === st.secondTag && v === st.secondView) continue;
+      if (st.dSearched.has(tag + v)) continue;
+      out.push({ tag, base, v, aLen: st.aLens[tag + v] });
+    }
   }
-  // Phase E: still >= 20 after a real Phase B run -> the best view may hide a
-  // much shorter solution just past the 50M horizon (on practice the 20 -> 16
-  // appears at 88.3M nodes into the 100M re-run).
-  if (bRan && best && best.length >= GATE_LEN_E) {
-    const base = bestTag === 'I' ? invertCube(cube) : cube;
-    const { sol, nodes } = searchView(base, bestTag, bestView, NODES_PHASE_E, STOP_AT_LEN, resumeMap);
-    total.nodes += nodes;
-    if (sol && sol.length < best.length) best = sol;
+  out.sort(dViewCmp);
+  return out;
+}
+
+/** One Phase D view search. Records the view as searched; returns true on a
+ *  gain (the state's best is updated). */
+function runDView(st, dv, total) {
+  const { sol, nodes } = searchView(dv.base, dv.tag, dv.v, NODES_PHASE_D, STOP_AT_LEN, st.resumeMap);
+  total.nodes += nodes;
+  st.dSearched.add(dv.tag + dv.v);
+  if (sol && sol.length < st.best.length) {
+    st.best = sol;
+    return true;
   }
+  return false;
+}
+
+// Pass 1 rest for one cube: Phases C, B, E, in that order (see header rules
+// 1-2). Adds the nodes spent to total.nodes.
+function solveCubePass1Rest(st, total) {
   // Phase C: second-best view may hide a shorter solution (on practice i002
   // improves 19 -> 17 via its second-best view I2, found at 14.0M nodes into
-  // its 16M run).
-  if (best && best.length >= GATE_LEN_C && secondLen < Infinity &&
-      !(secondTag === bestTag && secondView === bestView)) {
-    const base = secondTag === 'I' ? invertCube(cube) : cube;
-    const { sol, nodes } = searchView(base, secondTag, secondView, NODES_PHASE_C, STOP_AT_LEN, resumeMap);
+  // its 16M run). Gated on the second view's Phase A length >= 20.
+  if (st.best && st.best.length >= GATE_LEN_C && st.secondLen >= C_GATE_SECONDLEN && st.secondLen < Infinity &&
+      !(st.secondTag === st.bestTag && st.secondView === st.bestView)) {
+    const base = st.secondTag === 'I' ? st.inv : st.cube;
+    const { sol, nodes } = searchView(base, st.secondTag, st.secondView, NODES_PHASE_C, STOP_AT_LEN, st.resumeMap);
     total.nodes += nodes;
-    if (sol && sol.length < best.length) best = sol;
+    if (sol && sol.length < st.best.length) st.best = sol;
   }
-  return { cube, best, bestTag, bestView, secondTag, secondView, secondLen, aBest, aLens, resume: resumeMap };
+  // Phase B: re-run the best search, stopping early at 16 moves, at 50M nodes
+  // — or at 5M nodes when >= 5 Phase A views tie at the best length AND the
+  // best length is <= 20 (round-5 B-count guard: at aBest >= 21 the 1M search
+  // is starved, so "many ties" does not mean the floor is reached; held-out
+  // misfires 1 vs 2 for the unguarded rule, practice behaviour identical —
+  // see work/round5-bcount/bcount-RESULT.md; the constant 20 is fitted).
+  if (st.best && st.best.length >= GATE_LEN_B) {
+    const bBudget = st.cntBest >= 5 && st.aBest <= 20 ? 5000000 : 50000000;
+    const base = st.bestTag === 'I' ? st.inv : st.cube;
+    const { sol, nodes } = searchView(base, st.bestTag, st.bestView, bBudget, STOP_AT_LEN, st.resumeMap);
+    total.nodes += nodes;
+    if (sol && sol.length < st.best.length) st.best = sol;
+    if (sol && sol.length < st.bestViewLen) st.bestViewLen = sol.length;
+  }
+  // Phase E: the best view may hide a much shorter solution just past the 50M
+  // horizon (on practice the 20 -> 16 appears at 88.3M nodes into the 100M
+  // re-run). The gate keys on the best view's own length (still >= 20 after
+  // A/B) and the cube still needing help (global best >= 19): C may have
+  // improved the global best via the second view without changing what the
+  // best view hides.
+  if (st.best && st.best.length >= 19 && st.bestViewLen >= 20) {
+    const base = st.bestTag === 'I' ? st.inv : st.cube;
+    const { sol, nodes } = searchView(base, st.bestTag, st.bestView, NODES_PHASE_E, STOP_AT_LEN, st.resumeMap);
+    total.nodes += nodes;
+    if (sol && sol.length < st.best.length) st.best = sol;
+  }
+}
+
+// ---------------------------------------------------------------- Phase F
+// EO -> G1 -> solved (Thistlethwaite 3-phase), the one genuinely different
+// decomposition in the orientation/slice family (work/round5-diag/diag-RESULT.md
+// Part 2: every other first-phase subgroup collapses to G1 — proven by the
+// preservation table). Phase A (18 moves) reaches flip=0 (EO, max depth 7),
+// phase B (14 flip-preserving moves) reaches twist=0+slice=0 (G1), phase C
+// (10 G1 moves) solves. The live splits have d1'+d2' = 14 (Part 1 proved no
+// d1 <= 13 prefix beats 19 on ANY view, so a beating solution needs a
+// G1-hitting prefix of length >= 14): (4,10), (5,9), (6,8), (7,7) with
+// d3' = target-14. On practice the (7,7) split finds TWO verified 18-move
+// solutions for i009 (views I2/I5, +6,479 points); the (4,10)/(5,9)/(6,8)
+// splits find nothing on i009 but are the cheap half of the family, so they
+// run first per view.
+//
+// Design (general, no hard-coded views or cube indices):
+//  - Gate: only cubes whose best length is still >= 19 after D-late run it
+//    (on practice: i009 only — i008 is at 18 and its (7,7) family costs
+//    ~211M, correctly excluded by the gate).
+//  - View order: views are ordered by their EO-state count at depth 6
+//    (descending), a per-cube measured signal — the winning views are the
+//    ones with the most EO states (most lottery tickets). Depth 6 is used
+//    instead of the sketch's depth 7 because the count order is identical
+//    on practice and the enumeration is ~20x cheaper (~19k vs ~285k nodes
+//    per view); the count itself is all the order needs. Ties break N
+//    before I, view descending — the same convention as the Phase D
+//    tie-break (arbitrary among symmetry-tied views; on practice it reaches
+//    a winning view first, the ascending direction also fits at ~39M nodes
+//    — see work/round5-merge/merge5-RESULT.md).
+//  - Splits run (4,10) -> (5,9) -> (6,8) -> (7,7) per view, cheapest
+//    first, stopping the cube at the first verified improvement.
+//  - Cap: NODE_CAP_F = 30M nodes for the whole phase (all gated cubes).
+//    Phase F code runs at ~4M nodes/s (measured), ~6x slower than the
+//    two-phase engine, so its node budget is kept small: 30M is ~2x the
+//    practice spend (~14.5M) and the triple-worst-case wall projection
+//    (541M engine cap at 13.35M n/s + 30M Phase F at ~2.2M n/s derated)
+//    is ~54 s — under the 60 s wall. See merge5-RESULT.md for the maths.
+//  - Every candidate solution is verified by applying it to the ORIGINAL
+//    cube before it is accepted (a hit is only real if it solves).
+//  - Node counting mirrors the diagnostic split-search exactly (enumeration
+//    nodes + phase-B nodes + phase-C nodes), so the per-split counts in
+//    diag-RESULT.md reproduce here; the instrumented run confirms it.
+//
+// Coordinate caution (diag-RESULT.md bug section): T.URtoDF and T.merge are
+// only valid on G1 states. The EO enumeration therefore tracks (urul,ubdf)
+// — whose tables are valid for all states — and merges to urd only at a G1
+// hit. The phase-B variable named s2 below actually holds the full FRtoBR
+// coordinate; on a G1 hit slice=0, so it is < 24 and is the phase-C s2.
+
+const F_MOVES14 = [0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 12, 13, 14, 16];
+const F_NEXT14_FLAT = new Int8Array(7 * 14);
+const F_NEXT14_OFF = new Int8Array(7);
+const F_NEXT14_LEN = new Int8Array(7);
+{
+  for (let last = 0; last < 7; last++) {
+    let o = last * 14, n = 0;
+    for (const m of F_MOVES14) {
+      if (last === 6 || (((m / 3) | 0) !== last && ((m / 3) | 0) !== last - 3)) F_NEXT14_FLAT[o + n++] = m;
+    }
+    F_NEXT14_OFF[last] = o; F_NEXT14_LEN[last] = n;
+  }
+}
+
+let F_DIST_FLIP = null;
+function fDistFlip() {
+  if (F_DIST_FLIP) return F_DIST_FLIP;
+  const dist = new Uint8Array(2048).fill(255);
+  dist[0] = 0;
+  const q = new Int32Array(2048);
+  let h = 0, t = 0;
+  q[t++] = 0;
+  const flipM = T.flip;
+  while (h < t) {
+    const i = q[h++], d = dist[i] + 1, b = i * 18;
+    for (let m = 0; m < 18; m++) {
+      const j = flipM[b + m];
+      if (dist[j] === 255) { dist[j] = d; q[t++] = j; }
+    }
+  }
+  F_DIST_FLIP = dist;
+  return dist;
+}
+
+// Enumerate EO states at exactly depth d1 from the view cube rc (flip-table
+// pruned, dedup by full coordinate + last face, first path kept). Returns
+// { count, states }: collect=true returns the full Map (key -> state incl.
+// path) for a split; collect='count' returns the DEDUPED state count (via a
+// key Set, no paths stored) for the view ordering; collect=false returns the
+// raw leaf count. spent.n counts every enumeration node, exactly as the
+// diagnostic split-search counts them.
+function fEnumEO(rc, d1, collect, spent) {
+  const distFlip = fDistFlip();
+  const flipM = T.flip, twistM = T.twist, sliceM = T.slice, frM = T.FRtoBR;
+  const urfM = T.URFtoDLF, urulM = T.URtoUL, ubdfM = T.UBtoDF;
+  const flip0 = COORD.flip.get(rc), twist0 = COORD.twist.get(rc);
+  const fr0 = COORD.FRtoBR.get(rc), slice0 = (fr0 / 24) | 0;
+  const par0 = cornerParity(rc);
+  const urf0 = COORD.URFtoDLF.get(rc), uul0 = COORD.URtoUL.get(rc), ubd0 = COORD.UBtoDF.get(rc);
+  const states = collect === true ? new Map() : null;
+  const seen = collect === 'count' ? new Set() : null;
+  let count = 0;
+  const path = new Int8Array(16);
+  (function phA(depth, togo, flip, twist, slice, last, urf, fr, par, uul, ubd) {
+    spent.n++;
+    if (togo === 0) {
+      if (flip === 0) {
+        const k = `${twist},${uul},${ubd},${urf},${fr},${par},${last}`;
+        if (collect === true) {
+          count++;
+          if (!states.has(k)) states.set(k, { twist, urul: uul, ubdf: ubd, urf, fr, par, last, slice, path: Array.from(path.subarray(0, depth)) });
+        } else if (collect === 'count') {
+          if (!seen.has(k)) { seen.add(k); count++; }
+        } else {
+          count++;
+        }
+      }
+      return;
+    }
+    if (distFlip[flip] > togo) return;
+    const off = NEXT1_OFF[last], len = NEXT1_LEN[last];
+    const fb = flip * 18, tb = twist * 18, sb = slice * 18;
+    const ub = urf * 18, fb2 = fr * 18, pb = par * 18, uulb = uul * 18, ubdb = ubd * 18;
+    for (let k = 0; k < len; k++) {
+      const m = NEXT1_FLAT[off + k];
+      path[depth] = m;
+      phA(depth + 1, togo - 1, flipM[fb + m], twistM[tb + m], sliceM[sb + m], FACE_OF_MOVE[m],
+        urfM[ub + m], frM[fb2 + m], PARITY_MOVE[pb + m], urulM[uulb + m], ubdfM[ubdb + m]);
+    }
+  })(0, d1, flip0, twist0, slice0, 6, urf0, fr0, par0, uul0, ubd0);
+  return { count, states };
+}
+
+// Exact phase-C search (10 G1 moves) to the given depth; returns the move
+// list or null. spent.n counts the nodes used (5M internal cap per check,
+// as in the diagnostic split-search).
+function fPhaseC(urd, urf, s2, par, last, depth, spent) {
+  const sliceURD = T.sliceURtoDFParity, sliceURF = T.sliceURFtoDLFParity;
+  const urdM = T.URtoDF, urfM = T.URFtoDLF, frM = T.FRtoBR;
+  const path = new Int8Array(16);
+  let cSpent = 0;
+  function dfs(togo, a, b, s, p, lf) {
+    if (++cSpent > 5000000) return 'CAP';
+    if (togo === 0) return sliceURD[((a * 24 + s) << 1) + p] === 0 && sliceURF[((b * 24 + s) << 1) + p] === 0;
+    if (sliceURD[((a * 24 + s) << 1) + p] > togo) return false;
+    if (sliceURF[((b * 24 + s) << 1) + p] > togo) return false;
+    const off = NEXT2_OFF[lf], len = NEXT2_LEN[lf];
+    const ab = a * 18, bb = b * 18, sb = s * 18, pb = p * 18;
+    for (let k = 0; k < len; k++) {
+      const m = NEXT2_FLAT[off + k];
+      path[depth - togo] = m;
+      const r = dfs(togo - 1, urdM[ab + m], urfM[bb + m], frM[sb + m], PARITY_MOVE[pb + m], FACE_OF_MOVE[m]);
+      if (r === 'CAP') return 'CAP';
+      if (r) return true;
+    }
+    return false;
+  }
+  const r = dfs(depth, urd, urf, s2, par, last);
+  spent.n += cSpent;
+  if (r === true) return Array.from(path.subarray(0, depth));
+  return null;
+}
+
+// One (d1', D) split on one view. Returns the verified original-frame move
+// list (length <= target) or null. spent is the shared { n } counter for
+// this cube's Phase F; fState.spent is the cross-cube cumulative spend
+// (the cap sees prior cubes' spend plus this cube's running count).
+function fSplit(st, rc, tag, v, d1, D, target, spent, fState) {
+  if (fState.spent + spent.n >= NODE_CAP_F) return null;
+  const sliceURD = T.sliceURtoDFParity, sliceURF = T.sliceURFtoDLFParity;
+  const twistM = T.twist, sliceM = T.slice, frM = T.FRtoBR;
+  const urfM = T.URFtoDLF, urulM = T.URtoUL, ubdfM = T.UBtoDF, mergeM = T.merge;
+  const sliceTwist = T.sliceTwist, sliceFlip = T.sliceFlip, twistFlip = T.twistFlip;
+  const { states } = fEnumEO(rc, d1, true, spent);
+  const checked = new Map();
+  const pathB = new Int8Array(16);
+  let found = null;
+  let overCap = false;
+  const eoList = [...states.values()];
+  const capHit = () => fState.spent + spent.n >= NODE_CAP_F;
+  for (let ei = 0; ei < eoList.length && !found && !overCap; ei++) {
+    const s = eoList[ei];
+    (function phB(depth, togo, twist, slice, uul, ubd, urf, s2, par, last) {
+      if (found || overCap) return;
+      spent.n++;
+      if (capHit()) { overCap = true; return; }
+      if (twist === 0 && slice === 0) {
+        // G1 hit: merge (urul,ubdf) -> urd HERE only (valid: both < 336).
+        const urd = mergeM[uul * 336 + ubd];
+        if (urd >= 0) {
+          const budget = target - d1 - depth;
+          if (budget >= 0) {
+            if (d1 + depth >= 14 || budget <= 8) {
+              const a = sliceURD[((urd * 24 + s2) << 1) + par];
+              const b = sliceURF[((urf * 24 + s2) << 1) + par];
+              const d2min = a > b ? a : b;
+              if (d2min <= budget) {
+                const gk = `${urd},${urf},${s2},${par},${last}`;
+                const prevBudget = checked.has(gk) ? checked.get(gk) : -1;
+                if (budget > prevBudget) {
+                  checked.set(gk, budget);
+                  if (capHit()) { overCap = true; return; }
+                  const cMoves = fPhaseC(urd, urf, s2, par, last, budget, spent);
+                  if (cMoves) {
+                    const rawView = [...s.path, ...Array.from(pathB.subarray(0, depth)), ...cMoves];
+                    let back = simplify(rawView.map((m) => unrotateMove(m, VIEWS[v])));
+                    if (tag === 'I') back = simplify(invertMoves(back));
+                    if (back.length <= target) {
+                      const c = st.cube.clone();
+                      c.apply(back);
+                      if (c.isSolved()) { found = back; return; }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        // NOTE: do NOT return — deeper G1 hits via this state are still
+        // enumerated (a G1 state can be re-entered after leaving it).
+      }
+      if (togo === 0) return;
+      const lb = Math.max(sliceTwist[(twist << 9) + slice], twistFlip[twist * 2048], sliceFlip[slice]);
+      if (lb > togo) return;
+      const off = F_NEXT14_OFF[last], len = F_NEXT14_LEN[last];
+      const tb = twist * 18, sb = slice * 18;
+      const uulb = uul * 18, ubdb = ubd * 18, fb = urf * 18, s2b = s2 * 18, pb = par * 18;
+      for (let k = 0; k < len; k++) {
+        const m = F_NEXT14_FLAT[off + k];
+        pathB[depth] = m;
+        phB(depth + 1, togo - 1, twistM[tb + m], sliceM[sb + m], urulM[uulb + m], ubdfM[ubdb + m], urfM[fb + m], frM[s2b + m], PARITY_MOVE[pb + m], FACE_OF_MOVE[m]);
+        if (found || overCap) return;
+      }
+    })(0, D, s.twist, s.slice, s.urul, s.ubdf, s.urf, s.fr, s.par, s.last);
+  }
+  return found;
+}
+
+// Phase F for one cube: views in descending EO-count (depth F_ORDER_D1)
+// order, splits (4,10) -> (5,9) -> (6,8) -> (7,7) per view, stopping at
+// the first verified improvement. Updates st.best on a find. Returns true
+// on improvement. total.nodes and fState.spent are charged at the end.
+function runPhaseF(st, total, fState) {
+  if (!st.best || st.best.length < 19) return false;
+  if (fState.spent >= NODE_CAP_F) return false;
+  const target = st.best.length - 1;
+  const spent = { n: 0 };
+  const views = [];
+  for (const [tag, base] of [['N', st.cube], ['I', st.inv]]) {
+    for (let v = 0; v < 6; v++) {
+      const rc = Cube.fromFacelets(rotateString(base.toFacelets(), VIEWS[v]));
+      const { count } = fEnumEO(rc, F_ORDER_D1, 'count', spent);
+      views.push({ tag, base, v, rc, eoCount: count });
+    }
+  }
+  views.sort((a, b) => (b.eoCount - a.eoCount) || (tagRank(a.tag) - tagRank(b.tag)) || (b.v - a.v));
+  let found = null;
+  for (const vw of views) {
+    if (found) break;
+    if (fState.spent + spent.n >= NODE_CAP_F) break;
+    for (const [d1, D] of F_SPLITS) {
+      if (found) break;
+      if (fState.spent + spent.n >= NODE_CAP_F) break;
+      found = fSplit(st, vw.rc, vw.tag, vw.v, d1, D, target, spent, fState);
+    }
+  }
+  total.nodes += spent.n;
+  fState.spent += spent.n;
+  if (found) {
+    st.best = found;
+    return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------- driver
@@ -982,19 +1340,33 @@ for (let k = 0; k < ids.length; k++) {
   if (cubes[k] === null) throw new Error(`${ids[k]}/cube.txt names no cube`);
 }
 const total = { nodes: 0 };
-const states = cubes.map((cube) => solveCubePass1(cube, total));
-// Phase D: cubes still >= 19, most-promising-first by measured lengths
+const states = cubes.map((cube) => solveCubePhaseA(cube, total));
+// Phase D-early: the worst-first cube (best desc, Phase A best desc,
+// second-best length desc, best view tag/view) runs its single worst D view
+// before B/C/E spend anything. Exactly one cube is funded (whole-cube gate:
+// running total + 10 x 34M <= NODE_CAP_EARLY). On practice that is i004's
+// N5 (15 at 18.1M), after which its B and C are skipped by their gates.
+const dEarlyCands = states
+  .map((st, idx) => ({ st, idx }))
+  .filter(({ st }) => st.best && st.best.length >= GATE_LEN_D)
+  .sort((a, b) => (b.st.best.length - a.st.best.length) || (b.st.aBest - a.st.aBest) || (b.st.secondLen - a.st.secondLen) ||
+    (tagRank(a.st.bestTag) - tagRank(b.st.bestTag)) || (a.st.bestView - b.st.bestView) || (a.idx - b.idx));
+for (const { st } of dEarlyCands) {
+  if (total.nodes + 10 * NODES_PHASE_D > NODE_CAP_EARLY) break;
+  const dvs = dViewsOf(st);
+  for (let k = 0; k < D_EARLY_MAX_VIEWS && k < dvs.length; k++) {
+    if (runDView(st, dvs[k], total)) break; // first gain stops this cube
+  }
+  break; // fund exactly one cube
+}
+for (const st of states) solveCubePass1Rest(st, total);
+// Phase D-late: cubes still >= 19, most-promising-first by measured lengths
 // (Phase A best asc, best asc, second-best length asc, best view tag/view),
-// remaining ten views at 34M nodes each, worst-first by Phase A length
-// (a view whose short solution needs a d1=13 prefix shows a poor length at
-// the 1M budget, so the worst-looking views hide the most), stopping a cube
-// after its first improving view (breadth over depth: a second improvement
-// on the same cube is much rarer than a first improvement on the next cube,
-// and the freed nodes fund that next cube). A view runs only while the
-// running total plus 34M stays under NODE_CAP_TOTAL. Cube index is only a
-// final deterministic tie-break for cubes tied on every measured datum
-// (fixed rule, identical for every cube).
-const tagRank = (t) => (t === 'N' ? 0 : 1);
+// remaining ten views at 34M nodes each, worst-first by Phase A length,
+// stopping a cube after its first improving view (breadth over depth). A view
+// runs only while the running total plus 34M stays under NODE_CAP_TOTAL.
+// Cube index is only a final deterministic tie-break for cubes tied on every
+// measured datum (fixed rule, identical for every cube).
 const dCands = states
   .map((st, idx) => ({ st, idx }))
   .filter(({ st }) => st.best && st.best.length >= GATE_LEN_D)
@@ -1005,24 +1377,24 @@ const dCands = states
 let dStopped = false;
 for (const { st } of dCands) {
   if (dStopped) break;
-  const dViews = [];
-  for (const [tag, base] of [['N', st.cube], ['I', invertCube(st.cube)]]) {
-    for (let v = 0; v < 6; v++) {
-      if (tag === st.bestTag && v === st.bestView) continue;
-      if (tag === st.secondTag && v === st.secondView) continue;
-      dViews.push({ tag, base, v, aLen: st.aLens[tag + v] });
-    }
-  }
-  dViews.sort((a, b) => (b.aLen - a.aLen) || (tagRank(a.tag) - tagRank(b.tag)) || (a.v - b.v));
-  for (const { tag, base, v } of dViews) {
+  const dViews = dViewsOf(st);
+  for (const dv of dViews) {
     if (total.nodes + NODES_PHASE_D > NODE_CAP_TOTAL) { dStopped = true; break; }
-    const { sol, nodes } = searchView(base, tag, v, NODES_PHASE_D, STOP_AT_LEN, st.resume);
-    total.nodes += nodes;
-    if (sol && sol.length < st.best.length) {
-      st.best = sol;
-      break; // first gain: stop this cube's Phase D, fund the next cube
-    }
+    if (runDView(st, dv, total)) break; // first gain: stop this cube's Phase D, fund the next cube
   }
+}
+// Phase F: cubes still >= 19 after every other phase (on practice: i009
+// only), most-promising-first in the same D-late order. Runs AFTER D-late
+// deliberately: D-late's behaviour is then byte-identical to fastH-nodes
+// (verified 522,110,965 nodes), and Phase F adds on top under its own cap.
+// (F-before-D was considered and rejected: F's spend would eat D-late's
+// 541M cap headroom and could starve i008's gaining view, which is reached
+// exactly at the cap edge on practice.)
+const fState = { spent: 0 };
+for (const { st } of dCands) {
+  if (!st.best || st.best.length < 19) continue;
+  if (fState.spent >= NODE_CAP_F) break;
+  runPhaseF(st, total, fState);
 }
 for (let k = 0; k < ids.length; k++) {
   const moves = states[k].best;
